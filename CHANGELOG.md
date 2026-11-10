@@ -2,6 +2,10 @@
 
 ## 0.1.2 (Unreleased)
 
+- Reconstruct split-NDAX timestamps from recorded dt using the audited NewareNDA
+  policy, retaining exact checkpoints and reporting affected measurements.
+- Add opt-in, constant-memory repair for adjacent inverted NDA/NDAX timestamp
+  pairs, preserving complete measurements and emitting `ReorderedTimeWarning`.
 - Prefer Total Time over Time in all CSVs, with normalized labels and declared units.
 - Explain the preference in inspect(); preserve explicit overrides and remaining ambiguities.
 

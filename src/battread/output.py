@@ -337,6 +337,7 @@ def convert(
     encoding: str | None = None,
     header: HeaderOption = "infer",
     skiprows: int = 0,
+    reorder_time: bool = False,
 ) -> Path:
     """Read, standardize and atomically save a source without collecting chunks.
 
@@ -363,6 +364,7 @@ def convert(
         encoding: Explicit text encoding.
         header: Text header row, "infer", or None for headerless input.
         skiprows: Number of leading physical text lines to skip.
+        reorder_time: Repair adjacent inverted timestamped records for NDA/NDAX.
 
     Returns:
         The completed destination Path.
@@ -398,6 +400,7 @@ def convert(
         encoding=encoding,
         header=header,
         skiprows=skiprows,
+        reorder_time=reorder_time,
     )
     atomic = _AtomicDestination(target, overwrite=overwrite)
     with atomic as temporary:

@@ -40,6 +40,7 @@ def source(tmp_path: Path) -> Path:
         ("autodetect", 1),
         ("capacity_kind", "generic_capacity"),
         ("capacity_interval", "middle"),
+        ("reorder_time", 1),
     ],
 )
 def test_invalid_read_options_raise_domain_error(
@@ -62,6 +63,12 @@ def test_capacity_kind_requires_explicit_capacity_mapping(source: Path) -> None:
     """
     with pytest.raises(IncompatibleDataError, match=r"columns\['capacity'\]"):
         read(source, capacity_kind="cumulative_signed")
+
+
+def test_reorder_time_rejects_non_neware_source(source: Path) -> None:
+    """The explicit repair policy cannot silently alter other reader families."""
+    with pytest.raises(IncompatibleDataError, match="only for NDA/NDAX"):
+        read(source, reorder_time=True)
 
 
 @pytest.mark.parametrize("chunk_size", [0, -1, True, 1.5])

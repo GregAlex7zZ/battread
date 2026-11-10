@@ -122,6 +122,7 @@ def _options(
     encoding: str | None,
     header: HeaderOption,
     skiprows: int,
+    reorder_time: bool,
 ) -> ReadOptions:
     """Build the shared reader configuration at the public API boundary.
 
@@ -164,6 +165,8 @@ def _options(
         )
     if type(skiprows) is not int or skiprows < 0:
         raise IncompatibleDataError("skiprows must be a non-negative integer.")
+    if type(reorder_time) is not bool:
+        raise IncompatibleDataError("reorder_time must be a boolean.")
     return ReadOptions(
         columns=column_mapping,
         units=unit_mapping,
@@ -175,6 +178,7 @@ def _options(
         encoding=encoding,
         header=header,
         skiprows=skiprows,
+        reorder_time=reorder_time,
     )
 
 
@@ -236,6 +240,7 @@ def inspect(
     encoding: str | None = None,
     header: HeaderOption = "infer",
     skiprows: int = 0,
+    reorder_time: bool = False,
 ) -> InspectionResult:
     """Explain source structure and column decisions before attempting conversion.
 
@@ -264,6 +269,7 @@ def inspect(
         header: infer, None for headerless, or a zero-based nonblank table record.
         skiprows: Physical prefix lines to skip before header counting, including
             blanks.
+        reorder_time: Repair adjacent inverted timestamped records for NDA/NDAX.
 
     Returns:
         InspectionResult with positional matches, parser metadata and the known
@@ -281,6 +287,8 @@ def inspect(
     """
     source = _path(path)
     selected, _ = _REGISTRY.select(source, _reader_name(reader))
+    if reorder_time and selected.name != "neware":
+        raise IncompatibleDataError("reorder_time is supported only for NDA/NDAX.")
     options = _options(
         columns=columns,
         units=units,
@@ -292,6 +300,7 @@ def inspect(
         encoding=encoding,
         header=header,
         skiprows=skiprows,
+        reorder_time=reorder_time,
     )
     return selected.inspect(source, options)
 
@@ -310,6 +319,7 @@ def read(
     encoding: str | None = None,
     header: HeaderOption = "infer",
     skiprows: int = 0,
+    reorder_time: bool = False,
 ) -> pd.DataFrame:
     """Read and validate one complete source as a canonical pandas DataFrame.
 
@@ -338,6 +348,7 @@ def read(
         header: infer, None for headerless, or a zero-based nonblank table record.
         skiprows: Physical prefix lines to skip before header counting, including
             blanks.
+        reorder_time: Repair adjacent inverted timestamped records for NDA/NDAX.
 
     Returns:
         A complete canonical DataFrame preserving original row order and NaN cells.
@@ -365,6 +376,8 @@ def read(
     """
     source = _path(path)
     selected, _ = _REGISTRY.select(source, _reader_name(reader))
+    if reorder_time and selected.name != "neware":
+        raise IncompatibleDataError("reorder_time is supported only for NDA/NDAX.")
     options = _options(
         columns=columns,
         units=units,
@@ -376,6 +389,7 @@ def read(
         encoding=encoding,
         header=header,
         skiprows=skiprows,
+        reorder_time=reorder_time,
     )
     return selected.read(source, options)
 
@@ -395,6 +409,7 @@ def iter_read(
     encoding: str | None = None,
     header: HeaderOption = "infer",
     skiprows: int = 0,
+    reorder_time: bool = False,
 ) -> Iterator[pd.DataFrame]:
     """Yield canonical chunks while preserving one logical source's scientific state.
 
@@ -425,6 +440,7 @@ def iter_read(
         header: infer, None for headerless, or a zero-based nonblank table record.
         skiprows: Physical prefix lines to skip before header counting, including
             blanks.
+        reorder_time: Repair adjacent inverted timestamped records for NDA/NDAX.
 
     Yields:
         Canonical pandas DataFrames in original source order.
@@ -446,6 +462,8 @@ def iter_read(
         raise IncompatibleDataError("chunk_size must be a positive integer.")
     source = _path(path)
     selected, _ = _REGISTRY.select(source, _reader_name(reader))
+    if reorder_time and selected.name != "neware":
+        raise IncompatibleDataError("reorder_time is supported only for NDA/NDAX.")
     options = _options(
         columns=columns,
         units=units,
@@ -457,5 +475,6 @@ def iter_read(
         encoding=encoding,
         header=header,
         skiprows=skiprows,
+        reorder_time=reorder_time,
     )
     return selected.iter_read(source, options, chunk_size=chunk_size)

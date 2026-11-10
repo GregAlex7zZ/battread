@@ -34,11 +34,22 @@ validate this profile; it is not a bounded text-header inspection.
 
 Canonical time uses recorded timestamps, because the vendor's `Time` is a
 step clock that resets. Second-resolution timestamps remain second-resolution;
-duplicate times are preserved. Sparse timestamps remain NaN with a warning.
-Conflicting checkpoints for one measurement index fail. No interpolation,
-sorting, scientific row deduplication, or cycle analysis is performed.
+duplicate times are preserved. Split layouts reconstruct timestamps exactly as
+the audited NewareNDA policy: the recorded `dt` is forward-filled and accumulated
+between timestamp checkpoints, while every later checkpoint restores its exact
+recorded timestamp. `InterpolatedTimeWarning` reports the reconstructed count.
+Conflicting checkpoints for one measurement index fail. No sorting, scientific
+row deduplication, capacity/energy interpolation, or cycle analysis is performed.
 Measured current retains its sign. Capacity reconstruction is not inferred
 from Neware's step-dependent capacity fields.
+
+`read()`, `iter_read()` and `convert()` accept `reorder_time=True` for an
+explicit, limited repair policy. It stably swaps complete adjacent measurements
+when both have finite recorded timestamps and the second timestamp is earlier.
+Timestamp, current and voltage move together. The implementation buffers at most
+two records and emits `ReorderedTimeWarning` with the repaired-pair count.
+Missing timestamps are ordering boundaries; non-adjacent or remaining disorder
+still raises `NonMonotonicTimeError`. The default remains strict source order.
 
 The adapter intentionally bypasses the backend's high-level postprocessing.
 See [the decision record](../adr/0004-neware-strict-records.md).

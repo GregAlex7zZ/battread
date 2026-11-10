@@ -9,13 +9,11 @@ assertions document the expected scientific and API behavior.
 
 # pyright: reportPrivateUsage=false
 import importlib.util
-import math
 import struct
 import warnings
 import zipfile
 from datetime import datetime
 from pathlib import Path
-from typing import cast
 
 import pandas as pd
 import pytest
@@ -25,10 +23,15 @@ from battread import detect_format, inspect, iter_read, read
 from battread.exceptions import (
     CorruptedFileError,
     MissingDependencyError,
+    NonMonotonicTimeError,
     UnsupportedFormatError,
 )
 from battread.readers.models import ReadOptions
-from battread.warnings import MissingValueWarning
+from battread.warnings import (
+    InterpolatedTimeWarning,
+    MissingValueWarning,
+    ReorderedTimeWarning,
+)
 
 _DATA = Path(__file__).parents[1] / "data" / "neware"
 pytestmark = pytest.mark.skipif(
@@ -79,6 +82,7 @@ def test_chunks(filename: str, size: int) -> None:
     path = _DATA / filename
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", MissingValueWarning)
+        warnings.simplefilter("ignore", InterpolatedTimeWarning)
         expected = read(path)
         actual = pd.concat(iter_read(path, chunk_size=size), ignore_index=True)
     pd.testing.assert_frame_equal(actual, expected)
@@ -90,9 +94,10 @@ def test_sparse_ndax() -> None:
     Run with pytest; the assertions specify the expected measurements, preserved
     state or failure conditions for this regression.
     """
-    with pytest.warns(MissingValueWarning):
+    with pytest.warns(InterpolatedTimeWarning, match="9 split-NDAX") as caught:
         result = read(_DATA / "small.ndax")
-    assert result.time_s.isna().sum() == 9
+    assert caught[0].message.affected_count == 9
+    assert result.time_s.isna().sum() == 0
     assert result.voltage_V.iloc[0] == pytest.approx(1.11745625)
     assert all(result.current_mA == 0)
     with zipfile.ZipFile(_DATA / "small.ndax") as archive:
@@ -106,19 +111,26 @@ def test_sparse_ndax() -> None:
             [v * 1e-4 for v, _ in values[: len(result)]], rel=1e-12, abs=1e-14
         )
         metadata = archive.read("data_runInfo.ndc")[4096:]
-        checkpoints: dict[int, float] = {}
+        checkpoints: dict[int, tuple[float, float]] = {}
         for offset in range(0, len(metadata), 4096):
             for r in struct.iter_unpack(
                 "<ixffff8xiiiih53x", metadata[offset + 132 : offset + 4032]
             ):
                 if r[8]:
-                    checkpoints[int(r[8])] = int(r[6]) + int(r[9]) / 1000
-        origin = checkpoints[1]
+                    checkpoints[int(r[8])] = (
+                        int(r[6]) + int(r[9]) / 1000,
+                        int(r[5]) / 1000,
+                    )
+        origin = checkpoints[1][0]
+        reconstructed = None
+        interval = None
         for index, time in enumerate(result.time_s, start=1):
             if index in checkpoints:
-                assert time == pytest.approx(checkpoints[index] - origin, abs=1e-6)
+                reconstructed, interval = checkpoints[index]
             else:
-                assert math.isnan(cast(float, time))
+                assert reconstructed is not None and interval is not None
+                reconstructed += interval
+            assert time == pytest.approx(reconstructed - origin, abs=1e-6)
 
 
 @pytest.mark.parametrize("bts91", [False, True])
@@ -203,6 +215,42 @@ def test_full_ndax_wire_reference(tmp_path: Path, version: int) -> None:
     pd.testing.assert_frame_equal(
         pd.concat(iter_read(path, chunk_size=1), ignore_index=True), expected
     )
+
+
+def test_full_ndax_adjacent_timestamp_reordering(tmp_path: Path) -> None:
+    """Opt-in repair stably moves complete adjacent measurements with O(1) state."""
+    header = bytearray(517)
+    header[0], header[2] = 1, 2
+    records: list[bytes] = []
+    for index, (second, current) in enumerate(
+        [(2, 25000), (6, -12500), (4, 5000)], start=1
+    ):
+        record = bytearray(94)
+        record[0] = 0x55
+        struct.pack_into("<IIBB", record, 8, index, 0, 1, 4)
+        struct.pack_into("<Qii", record, 23, 0, 35000, current)
+        struct.pack_into("<HBBBBB", record, 75, 2024, 1, 1, 12, 0, second)
+        struct.pack_into("<i", record, 82, 5)
+        records.append(bytes(record))
+    path = tmp_path / "inverted.ndax"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("data.ndc", header + b"".join(records))
+
+    with pytest.raises(NonMonotonicTimeError):
+        read(path)
+    with pytest.warns(ReorderedTimeWarning, match="1 adjacent") as caught:
+        actual = pd.concat(
+            iter_read(path, chunk_size=1, reorder_time=True), ignore_index=True
+        )
+    assert caught[0].message.affected_count == 1
+    expected = pd.DataFrame(
+        {
+            "time_s": [0.0, 2.0, 4.0],
+            "current_mA": [2.5, 0.5, -1.25],
+            "voltage_V": [3.5, 3.5, 3.5],
+        }
+    )
+    pd.testing.assert_frame_equal(actual, expected)
 
 
 @pytest.mark.parametrize("version", [11, 14, 16, 17])

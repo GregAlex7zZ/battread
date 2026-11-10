@@ -13,6 +13,7 @@
 import math
 import mmap
 import struct
+import warnings
 import zipfile
 from collections.abc import Callable, Generator, Iterator
 from datetime import UTC, datetime, timedelta
@@ -31,6 +32,7 @@ from battread.exceptions import (
 from battread.readers.delimited import DelimitedReader, _inspection_matches, _TablePlan
 from battread.readers.models import FormatInfo, ReaderCapabilities, ReadOptions
 from battread.recognition.models import InspectionResult, ReaderHint
+from battread.warnings import InterpolatedTimeWarning, ReorderedTimeWarning
 
 _COLUMNS = ("Timestamp", "Current(mA)", "Voltage")
 _HINTS = (
@@ -216,17 +218,20 @@ def _blocks(stream: IO[bytes]) -> Iterator[bytes]:
         yield block
 
 
-def _run_times(archive: zipfile.ZipFile, version: int) -> dict[int, datetime]:
-    """Read recorded split-NDAX timestamp checkpoints keyed by measurement index.
+def _run_times(
+    archive: zipfile.ZipFile, version: int
+) -> dict[int, tuple[datetime, timedelta]]:
+    """Read timestamp/dt checkpoints keyed by split-NDAX measurement index.
 
     Validate a unique matching metadata member and millisecond/index ranges.
-    Identical repeated checkpoints share one key; conflicting timestamps fail.
-    Return recorded datetimes only, never interpolated scientific time.
+    Identical repeated checkpoints share one key; conflicting timestamp or dt
+    values fail. dt is the vendor-recorded increment used by NewareNDA to
+    reconstruct measurement timestamps between checkpoints.
     """
     if archive.namelist().count("data_runInfo.ndc") != 1:
         raise UnsupportedFormatError("Split NDAX lacks recorded timestamp metadata.")
     layout, trailer, _, _ = _SPLIT[version]
-    result: dict[int, datetime] = {}
+    result: dict[int, tuple[datetime, timedelta]] = {}
     with archive.open("data_runInfo.ndc") as stream:
         header = stream.read(4096)
         if len(header) != 4096 or header[0] != 18 or header[2] != version:
@@ -245,9 +250,11 @@ def _run_times(archive: zipfile.ZipFile, version: int) -> dict[int, datetime]:
                 time = _EPOCH + timedelta(
                     seconds=int(record[6]), milliseconds=int(record[9])
                 )
-                if index in result and result[index] != time:
+                interval = timedelta(milliseconds=int(record[5]))
+                checkpoint = (time, interval)
+                if index in result and result[index] != checkpoint:
                     raise CorruptedFileError("Conflicting NDAX timestamp checkpoints.")
-                result[index] = time
+                result[index] = checkpoint
     return result
 
 
@@ -257,9 +264,10 @@ def _split_records(
     """Join split measurement slots to recorded times while retaining interior zeros.
 
     Scan primary blocks to locate trailing reserved padding, then stream
-    (timestamp_or_None, current_mA, voltage_V). Missing checkpoints remain
-    missing. The checkpoint dictionary consumes memory proportional to metadata
-    count; unsupported ambiguity must not be repaired by interpolation.
+    (timestamp, current_mA, voltage_V). Match NewareNDA's audited time policy:
+    forward-fill recorded dt and add it for every row without a checkpoint;
+    each later checkpoint restores the exact recorded timestamp. Reconstruction
+    state is constant-size beyond the checkpoint dictionary.
     """
     times = _run_times(archive, version)
     if not times:
@@ -278,12 +286,31 @@ def _split_records(
         raise CorruptedFileError("NDAX timestamp refers to an absent primary record.")
     with archive.open("data.ndc") as stream:
         index = 0
+        last_time: datetime | None = None
+        interval: timedelta | None = None
+        reconstructed = 0
         for block in _blocks(stream):
             for voltage, current in struct.iter_unpack("<ff", block[132:-4]):
                 index += 1
                 if index > last:
+                    if reconstructed:
+                        warnings.warn(
+                            InterpolatedTimeWarning(reconstructed), stacklevel=2
+                        )
                     return
-                yield times.get(index), current * current_scale, voltage * voltage_scale
+                checkpoint = times.get(index)
+                if checkpoint is not None:
+                    timestamp, interval = checkpoint
+                elif last_time is not None and interval is not None:
+                    timestamp = last_time + interval
+                    reconstructed += 1
+                else:
+                    timestamp = None
+                if timestamp is not None:
+                    last_time = timestamp
+                yield timestamp, current * current_scale, voltage * voltage_scale
+        if reconstructed:
+            warnings.warn(InterpolatedTimeWarning(reconstructed), stacklevel=2)
 
 
 def _ndax_records(path: Path) -> Generator[tuple[datetime | None, float, float]]:
@@ -370,6 +397,41 @@ def _rows(
         ]
 
 
+def _reorder_adjacent_records(
+    records: Iterator[tuple[datetime | None, float, float]],
+) -> Iterator[tuple[datetime | None, float, float]]:
+    """Stably swap adjacent finite timestamp inversions with constant memory.
+
+    Move the complete measurement tuple so timestamp, current and voltage remain
+    associated. Missing timestamps are hard ordering boundaries; larger or
+    non-adjacent disorder remains visible to the canonical monotonicity check.
+    """
+    pending: tuple[datetime | None, float, float] | None = None
+    repaired = 0
+    for current in records:
+        if pending is None:
+            pending = current
+            continue
+        previous_time = pending[0]
+        current_time = current[0]
+        if (
+            previous_time is not None
+            and current_time is not None
+            and current_time < previous_time
+        ):
+            yield current
+            yield pending
+            pending = None
+            repaired += 1
+        else:
+            yield pending
+            pending = current
+    if pending is not None:
+        yield pending
+    if repaired:
+        warnings.warn(ReorderedTimeWarning(repaired), stacklevel=2)
+
+
 class NewareReader(DelimitedReader):
     """Decode experimental NDA/NDAX through isolated optional raw backend decoders.
 
@@ -424,6 +486,8 @@ class NewareReader(DelimitedReader):
         records = (
             _nda_records(path) if information.format == "nda" else _ndax_records(path)
         )
+        if options.reorder_time:
+            records = _reorder_adjacent_records(records)
         try:
             if next(records, None) is None:
                 raise CorruptedFileError("Neware source contains no scientific rows.")
@@ -455,6 +519,8 @@ class NewareReader(DelimitedReader):
         records = (
             _nda_records(path) if information.format == "nda" else _ndax_records(path)
         )
+        if options.reorder_time:
+            records = _reorder_adjacent_records(records)
         matches = _inspection_matches(_PLAN, options, vendor="neware", hints=_HINTS)
         return self._iter_table(
             _PLAN,

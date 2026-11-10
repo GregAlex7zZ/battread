@@ -52,3 +52,31 @@ class MalformedValueWarning(PartialRecoveryWarning):
         self.affected_counts = MappingProxyType(counts)
         details = ", ".join(f"{column}: {count}" for column, count in counts.items())
         super().__init__(f"Malformed numeric cells were retained as NaN ({details}).")
+
+
+class ReorderedTimeWarning(PartialRecoveryWarning):
+    """Report adjacent timestamped records reordered during Neware ingestion."""
+
+    affected_count: int
+
+    def __init__(self, affected_count: int) -> None:
+        """Record the number of adjacent inverted pairs repaired explicitly."""
+        self.affected_count = int(affected_count)
+        noun = "pair" if self.affected_count == 1 else "pairs"
+        super().__init__(
+            f"Reordered {self.affected_count} adjacent Neware timestamp {noun}."
+        )
+
+
+class InterpolatedTimeWarning(PartialRecoveryWarning):
+    """Report split-NDAX timestamps reconstructed from recorded dt values."""
+
+    affected_count: int
+
+    def __init__(self, affected_count: int) -> None:
+        """Record how many measurement timestamps were reconstructed."""
+        self.affected_count = int(affected_count)
+        noun = "timestamp" if self.affected_count == 1 else "timestamps"
+        super().__init__(
+            f"Reconstructed {self.affected_count} split-NDAX {noun} from recorded dt."
+        )

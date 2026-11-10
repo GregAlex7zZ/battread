@@ -57,6 +57,8 @@ class ReadOptions:
         encoding: Optional text encoding.
         header: "infer", physical header row index, or None for no header.
         skiprows: Number of leading physical lines to skip.
+        reorder_time: Repair adjacent inverted timestamped records in supported
+            binary readers. False preserves strict source order.
     """
 
     columns: ColumnMapping = field(default_factory=_empty_columns)
@@ -69,6 +71,7 @@ class ReadOptions:
     encoding: str | None = None
     header: HeaderOption = "infer"
     skiprows: int = 0
+    reorder_time: bool = False
 
 
 @dataclass(frozen=True, slots=True)
