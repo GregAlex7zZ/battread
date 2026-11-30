@@ -96,7 +96,9 @@ def test_sparse_ndax() -> None:
     """
     with pytest.warns(InterpolatedTimeWarning, match="9 split-NDAX") as caught:
         result = read(_DATA / "small.ndax")
-    assert caught[0].message.affected_count == 9
+    message = caught[0].message
+    assert isinstance(message, InterpolatedTimeWarning)
+    assert message.affected_count == 9
     assert result.time_s.isna().sum() == 0
     assert result.voltage_V.iloc[0] == pytest.approx(1.11745625)
     assert all(result.current_mA == 0)
@@ -242,7 +244,9 @@ def test_full_ndax_adjacent_timestamp_reordering(tmp_path: Path) -> None:
         actual = pd.concat(
             iter_read(path, chunk_size=1, reorder_time=True), ignore_index=True
         )
-    assert caught[0].message.affected_count == 1
+    message = caught[0].message
+    assert isinstance(message, ReorderedTimeWarning)
+    assert message.affected_count == 1
     expected = pd.DataFrame(
         {
             "time_s": [0.0, 2.0, 4.0],

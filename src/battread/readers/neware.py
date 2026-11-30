@@ -399,7 +399,7 @@ def _rows(
 
 def _reorder_adjacent_records(
     records: Iterator[tuple[datetime | None, float, float]],
-) -> Iterator[tuple[datetime | None, float, float]]:
+) -> Generator[tuple[datetime | None, float, float]]:
     """Stably swap adjacent finite timestamp inversions with constant memory.
 
     Move the complete measurement tuple so timestamp, current and voltage remain
