@@ -43,3 +43,4 @@ nav:
       - Neware records decision: adr/0004-neware-strict-records.md
       - Typed pandas decision: adr/0005-typed-pandas-boundary.md
       - CSV total-clock decision: adr/0009-csv-total-time-preference.md
+      - Neware step-clock decision: adr/0010-neware-step-clock-time.md

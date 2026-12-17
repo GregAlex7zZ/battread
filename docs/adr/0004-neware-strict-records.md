@@ -1,6 +1,7 @@
 # 0004: Strict Neware records and recorded timestamps
 
-Status: accepted.
+Status: accepted; split-NDAX time superseded by
+[0010](0010-neware-step-clock-time.md).
 
 The audited NewareNDA 2026.6.11 high-level functions sort or deduplicate NDA
 measurements and interpolate split NDAX timestamps. These operations conflict

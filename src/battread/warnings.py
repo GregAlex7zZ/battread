@@ -80,3 +80,25 @@ class InterpolatedTimeWarning(PartialRecoveryWarning):
         super().__init__(
             f"Reconstructed {self.affected_count} split-NDAX {noun} from recorded dt."
         )
+
+
+class ClockDiscrepancyWarning(PartialRecoveryWarning):
+    """Report split-NDAX points where the computer clock disagreed with the cycler.
+
+    Elapsed time follows the instrument's step clock. A recording-computer clock
+    adjustment, or an unrecorded pause, appears as such a discrepancy.
+    """
+
+    affected_count: int
+    largest_s: float
+
+    def __init__(self, affected_count: int, largest_s: float) -> None:
+        """Record how many checkpoint intervals disagreed and the largest offset."""
+        self.affected_count = int(affected_count)
+        self.largest_s = float(largest_s)
+        noun = "interval" if self.affected_count == 1 else "intervals"
+        super().__init__(
+            "Recording-computer clock differed from the Neware step clock in "
+            f"{self.affected_count} checkpoint {noun} "
+            f"(largest {self.largest_s:+.3f} s); elapsed time follows the step clock."
+        )

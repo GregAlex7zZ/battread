@@ -32,12 +32,23 @@ zero padding from measurements. Interior zero voltage/current rows are kept.
 Split-NDAX inspection also scans primary blocks and timestamp metadata to
 validate this profile; it is not a bounded text-header inspection.
 
-Canonical time uses recorded timestamps, because the vendor's `Time` is a
-step clock that resets. Second-resolution timestamps remain second-resolution;
-duplicate times are preserved. Split layouts reconstruct timestamps exactly as
-the audited NewareNDA policy: the recorded `dt` is forward-filled and accumulated
-between timestamp checkpoints, while every later checkpoint restores its exact
-recorded timestamp. `InterpolatedTimeWarning` reports the reconstructed count.
+Full NDA/NDAX records use recorded timestamps. Second-resolution timestamps
+remain second-resolution; duplicate times are preserved.
+
+Split NDAX layouts take elapsed time from the instrument's step clock, because
+the recording computer's clock can be adjusted during a test. The first
+checkpoint's timestamp is the origin. A checkpoint's elapsed time is its step's
+start plus the recorded step time; a step starts at the preceding measurement,
+because Neware records each step's final point when the step ends. Rows without
+a checkpoint add the forward-filled recorded `dt`, as in the audited NewareNDA
+policy. `InterpolatedTimeWarning` reports the reconstructed count. The recorded
+timestamp is used only where the step clock cannot place a checkpoint: a step
+entered at a nonzero step time, or a step clock that decreases within a step.
+Consecutive checkpoints whose wall-clock and step-clock increments differ by
+more than one second are counted and reported with `ClockDiscrepancyWarning`,
+including the largest signed difference. A computer clock adjustment or an
+unrecorded pause appears this way. See
+[the decision record](../adr/0010-neware-step-clock-time.md).
 Conflicting checkpoints for one measurement index fail. No sorting, scientific
 row deduplication, capacity/energy interpolation, or cycle analysis is performed.
 Measured current retains its sign. Capacity reconstruction is not inferred

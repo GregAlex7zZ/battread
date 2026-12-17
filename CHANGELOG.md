@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.3 (Unreleased)
+
+- Take split-NDAX elapsed time from the instrument step clock, starting each
+  step at the preceding measurement, so recording-computer clock adjustments no
+  longer stop conversion; report clock differences with `ClockDiscrepancyWarning`.
+
 ## 0.1.2
 
 - Reconstruct split-NDAX timestamps from recorded dt using the audited NewareNDA
