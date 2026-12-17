@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.3 (Unreleased)
+## 0.1.3
 
 - Take split-NDAX elapsed time from the instrument step clock, starting each
   step at the preceding measurement, so recording-computer clock adjustments no
