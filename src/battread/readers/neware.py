@@ -19,7 +19,7 @@ from collections.abc import Callable, Generator, Iterator
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from pathlib import Path
-from typing import IO, Protocol, cast
+from typing import IO, NamedTuple, Protocol, cast
 
 import pandas as pd
 
@@ -32,7 +32,11 @@ from battread.exceptions import (
 from battread.readers.delimited import DelimitedReader, _inspection_matches, _TablePlan
 from battread.readers.models import FormatInfo, ReaderCapabilities, ReadOptions
 from battread.recognition.models import InspectionResult, ReaderHint
-from battread.warnings import InterpolatedTimeWarning, ReorderedTimeWarning
+from battread.warnings import (
+    ClockDiscrepancyWarning,
+    InterpolatedTimeWarning,
+    ReorderedTimeWarning,
+)
 
 _COLUMNS = ("Timestamp", "Current(mA)", "Voltage")
 _HINTS = (
@@ -218,20 +222,37 @@ def _blocks(stream: IO[bytes]) -> Iterator[bytes]:
         yield block
 
 
-def _run_times(
-    archive: zipfile.ZipFile, version: int
-) -> dict[int, tuple[datetime, timedelta]]:
-    """Read timestamp/dt checkpoints keyed by split-NDAX measurement index.
+class _Checkpoint(NamedTuple):
+    """Hold one split-NDAX timing record for a measurement index.
+
+    ``time`` is the recording computer's clock, ``interval`` the recorded dt,
+    ``step_time_ms`` the instrument's step clock and ``step`` its step number.
+    """
+
+    time: datetime
+    interval: timedelta
+    step_time_ms: int
+    step: int
+
+
+# Wall-clock and step-clock increments between consecutive checkpoints agree to
+# the instrument's 100 ms resolution; larger differences are reported.
+_CLOCK_TOLERANCE = timedelta(seconds=1)
+
+
+def _run_times(archive: zipfile.ZipFile, version: int) -> dict[int, _Checkpoint]:
+    """Read timing checkpoints keyed by split-NDAX measurement index.
 
     Validate a unique matching metadata member and millisecond/index ranges.
-    Identical repeated checkpoints share one key; conflicting timestamp or dt
-    values fail. dt is the vendor-recorded increment used by NewareNDA to
-    reconstruct measurement timestamps between checkpoints.
+    Identical repeated checkpoints share one key; conflicting values fail.
+    dt is the vendor-recorded increment used by NewareNDA to reconstruct
+    measurement timestamps between checkpoints. The step clock is the
+    instrument's elapsed time within the current step, in milliseconds.
     """
     if archive.namelist().count("data_runInfo.ndc") != 1:
         raise UnsupportedFormatError("Split NDAX lacks recorded timestamp metadata.")
     layout, trailer, _, _ = _SPLIT[version]
-    result: dict[int, tuple[datetime, timedelta]] = {}
+    result: dict[int, _Checkpoint] = {}
     with archive.open("data_runInfo.ndc") as stream:
         header = stream.read(4096)
         if len(header) != 4096 or header[0] != 18 or header[2] != version:
@@ -247,11 +268,17 @@ def _run_times(
                     raise CorruptedFileError(
                         "Invalid NDAX timestamp index/milliseconds."
                     )
+                if int(record[0]) < 0:
+                    raise CorruptedFileError("Negative NDAX step time.")
                 time = _EPOCH + timedelta(
                     seconds=int(record[6]), milliseconds=int(record[9])
                 )
-                interval = timedelta(milliseconds=int(record[5]))
-                checkpoint = (time, interval)
+                checkpoint = _Checkpoint(
+                    time,
+                    timedelta(milliseconds=int(record[5])),
+                    int(record[0]),
+                    int(record[7]),
+                )
                 if index in result and result[index] != checkpoint:
                     raise CorruptedFileError("Conflicting NDAX timestamp checkpoints.")
                 result[index] = checkpoint
@@ -261,13 +288,21 @@ def _run_times(
 def _split_records(
     archive: zipfile.ZipFile, version: int
 ) -> Iterator[tuple[datetime | None, float, float]]:
-    """Join split measurement slots to recorded times while retaining interior zeros.
+    """Join split measurement slots to elapsed time from the instrument step clock.
 
     Scan primary blocks to locate trailing reserved padding, then stream
-    (timestamp, current_mA, voltage_V). Match NewareNDA's audited time policy:
-    forward-fill recorded dt and add it for every row without a checkpoint;
-    each later checkpoint restores the exact recorded timestamp. Reconstruction
-    state is constant-size beyond the checkpoint dictionary.
+    (timestamp, current_mA, voltage_V). The first checkpoint's recorded
+    timestamp is the origin. A checkpoint's elapsed time is its step's start
+    plus the recorded step clock; a step starts at the preceding measurement,
+    because Neware records each step's final point when the step ends. Rows
+    without a checkpoint add the forward-filled recorded dt, as in NewareNDA.
+
+    The recording computer's clock can be adjusted during a test, so it is
+    used only where the step clock cannot place a checkpoint: a step entered
+    at a nonzero step time, or a step clock that decreases within one step.
+    Consecutive checkpoints whose wall-clock and step-clock increments differ
+    by more than one second are reported with ``ClockDiscrepancyWarning``.
+    Reconstruction state is constant-size beyond the checkpoint dictionary.
     """
     times = _run_times(archive, version)
     if not times:
@@ -284,33 +319,71 @@ def _split_records(
                     last = max(last, count)
     if last > count:
         raise CorruptedFileError("NDAX timestamp refers to an absent primary record.")
+    reconstructed = 0
+    discrepancies = 0
+    largest = timedelta()
+
+    def report() -> None:
+        """Emit aggregate warnings once the measurements have been produced."""
+        if reconstructed:
+            warnings.warn(InterpolatedTimeWarning(reconstructed), stacklevel=3)
+        if discrepancies:
+            warnings.warn(
+                ClockDiscrepancyWarning(discrepancies, largest.total_seconds()),
+                stacklevel=3,
+            )
+
     with archive.open("data.ndc") as stream:
         index = 0
-        last_time: datetime | None = None
+        origin: datetime | None = None
+        elapsed: timedelta | None = None
         interval: timedelta | None = None
-        reconstructed = 0
+        previous: _Checkpoint | None = None
+        previous_elapsed = timedelta()
+        step_start = timedelta()
         for block in _blocks(stream):
             for voltage, current in struct.iter_unpack("<ff", block[132:-4]):
                 index += 1
                 if index > last:
-                    if reconstructed:
-                        warnings.warn(
-                            InterpolatedTimeWarning(reconstructed), stacklevel=2
-                        )
+                    report()
                     return
                 checkpoint = times.get(index)
                 if checkpoint is not None:
-                    timestamp, interval = checkpoint
-                elif last_time is not None and interval is not None:
-                    timestamp = last_time + interval
+                    interval = checkpoint.interval
+                    step_time = timedelta(milliseconds=checkpoint.step_time_ms)
+                    if previous is None or elapsed is None:
+                        origin = checkpoint.time
+                        elapsed = timedelta()
+                        step_start = -step_time
+                    else:
+                        wall = checkpoint.time - previous.time
+                        if checkpoint.step != previous.step:
+                            if checkpoint.step_time_ms == 0:
+                                step_start = elapsed
+                                elapsed = step_start
+                            else:
+                                elapsed = previous_elapsed + wall
+                                step_start = elapsed - step_time
+                        elif checkpoint.step_time_ms >= previous.step_time_ms:
+                            elapsed = step_start + step_time
+                        else:
+                            elapsed = previous_elapsed + wall
+                            step_start = elapsed - step_time
+                        difference = wall - (elapsed - previous_elapsed)
+                        if abs(difference) > _CLOCK_TOLERANCE:
+                            discrepancies += 1
+                            if abs(difference) > abs(largest):
+                                largest = difference
+                    previous = checkpoint
+                    previous_elapsed = elapsed
+                elif elapsed is not None and interval is not None:
+                    elapsed += interval
                     reconstructed += 1
-                else:
-                    timestamp = None
-                if timestamp is not None:
-                    last_time = timestamp
+                timestamp = (
+                    None if origin is None or elapsed is None else origin + elapsed
+                )
                 yield timestamp, current * current_scale, voltage * voltage_scale
-        if reconstructed:
-            warnings.warn(InterpolatedTimeWarning(reconstructed), stacklevel=2)
+        report()
 
 
 def _ndax_records(path: Path) -> Generator[tuple[datetime | None, float, float]]:

@@ -23,7 +23,7 @@ Synthetic wire fixtures are constructed with standard struct packing for
 NDA130 BTS9/BTS9.1, full NDC2/NDC5 and split NDC11/NDC14/NDC16/NDC17. Their
 hand-declared reference is time [0,2,4] seconds and current [2.5,-1.25,0] mA;
 voltage is 3.5 V, with an interior zero-voltage sample in split layouts. They
-verify sign, units, step-clock independence, padding and chunk equivalence.
+verify sign, units, step-clock elapsed time, padding and chunk equivalence.
 Split layouts storing A are encoded with current divided by 1000. The 1e-7
 relative tolerance reflects float32 wire precision. These fixtures are
 synthetic compatibility checks, not additional instrument acquisitions.

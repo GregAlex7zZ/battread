@@ -28,6 +28,7 @@ from battread.exceptions import (
 )
 from battread.readers.models import ReadOptions
 from battread.warnings import (
+    ClockDiscrepancyWarning,
     InterpolatedTimeWarning,
     MissingValueWarning,
     ReorderedTimeWarning,
@@ -290,12 +291,12 @@ def test_split_ndax_wire_reference(tmp_path: Path, version: int) -> None:
             layout,
             metadata,
             132 + (index - 1) * size,
+            (index - 1) * 2000,
             0,
             0,
             0,
             0,
-            0,
-            0,
+            2000,
             1_700_000_000 + index * 2,
             1,
             index,
@@ -412,3 +413,125 @@ def test_explicit_reader_invalid_source(tmp_path: Path) -> None:
         adapter.NewareReader().read(path, ReadOptions())
     with pytest.raises(UnsupportedFormatError, match="Neware"):
         adapter.NewareReader().inspect(path, ReadOptions())
+
+
+_Checkpoint = tuple[int, int, int, int]
+
+
+def _split17(path: Path, rows: list[tuple[float, _Checkpoint | None]]) -> Path:
+    """Write a synthetic NDC17 split archive and return its path.
+
+    Each row is (current_mA, checkpoint); voltage is a constant 3.5 V. A
+    checkpoint is (step_time_ms, dt_ms, wall_ms_since_epoch, step).
+    """
+    header = bytearray(4096)
+    header[0], header[2] = 1, 17
+    run_header = bytearray(header)
+    run_header[0] = 18
+    primary, metadata = bytearray(4096), bytearray(4096)
+    layout = "<ixffff8xiiiih53x"
+    size = struct.calcsize(layout)
+    slot = 0
+    for index, (current, checkpoint) in enumerate(rows, start=1):
+        struct.pack_into("<ff", primary, 132 + (index - 1) * 8, 3.5, current / 1000)
+        if checkpoint is not None:
+            step_time, dt, wall, step = checkpoint
+            struct.pack_into(
+                layout,
+                metadata,
+                132 + slot * size,
+                step_time,
+                0,
+                0,
+                0,
+                0,
+                dt,
+                wall // 1000,
+                step,
+                index,
+                wall % 1000,
+            )
+            slot += 1
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("data.ndc", header + primary)
+        archive.writestr("data_runInfo.ndc", run_header + metadata)
+    return path
+
+
+_WALL = 1_700_000_000_000
+
+
+def test_split_ndax_time_follows_step_clock_across_clock_adjustment(
+    tmp_path: Path,
+) -> None:
+    """A recording-computer clock moved back mid-step must not move time back.
+
+    The step clock keeps counting; the 104.045 s backward wall-clock jump is
+    reported once and elapsed time stays monotonic.
+    """
+    path = _split17(
+        tmp_path / "jump.ndax",
+        [
+            (1.0, (0, 0, _WALL, 1)),
+            (1.0, (10_000, 10_000, _WALL + 10_000, 1)),
+            (1.0, (20_000, 10_000, _WALL + 20_000 - 104_045, 1)),
+            (1.0, (30_000, 10_000, _WALL + 30_000 - 104_045, 1)),
+        ],
+    )
+    with pytest.warns(ClockDiscrepancyWarning) as caught:
+        result = read(path)
+    assert result.time_s.tolist() == [0.0, 10.0, 20.0, 30.0]
+    messages = [
+        w.message for w in caught if isinstance(w.message, ClockDiscrepancyWarning)
+    ]
+    assert len(messages) == 1
+    assert messages[0].affected_count == 1
+    assert messages[0].largest_s == pytest.approx(-104.045)
+
+
+def test_split_ndax_step_starts_at_previous_point(tmp_path: Path) -> None:
+    """A step whose first wall time is 0.1 s early starts at the previous point.
+
+    Steps sample at different rates; rows without checkpoints add recorded dt.
+    No reordering or clock warning is needed for the 100 ms resolution offset.
+    """
+    path = _split17(
+        tmp_path / "steps.ndax",
+        [
+            (1.0, (0, 0, _WALL, 1)),
+            (1.0, (10_000, 10_000, _WALL + 10_000, 1)),
+            (1.0, None),
+            (1.0, (25_500, 5_500, _WALL + 25_500, 1)),
+            (-1.0, (0, 0, _WALL + 25_400, 2)),
+            (-1.0, (100, 100, _WALL + 25_500, 2)),
+            (-1.0, None),
+            (-1.0, (200, 100, _WALL + 25_600, 2)),
+        ],
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = read(path)
+        chunked = pd.concat(iter_read(path, chunk_size=3), ignore_index=True)
+    assert not [w for w in caught if isinstance(w.message, ClockDiscrepancyWarning)]
+    assert result.time_s.tolist() == pytest.approx(
+        [0.0, 10.0, 20.0, 25.5, 25.5, 25.6, 25.7, 25.7]
+    )
+    pd.testing.assert_frame_equal(chunked, result)
+
+
+def test_split_ndax_unplaceable_step_uses_wall_clock(tmp_path: Path) -> None:
+    """A step entered at nonzero step time falls back to the wall-clock increment."""
+    path = _split17(
+        tmp_path / "entered.ndax",
+        [
+            (1.0, (0, 0, _WALL, 1)),
+            (1.0, (5_000, 5_000, _WALL + 5_000, 1)),
+            (1.0, (3_000, 3_000, _WALL + 8_000, 2)),
+            (1.0, (4_000, 1_000, _WALL + 9_000, 2)),
+        ],
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = read(path)
+    assert not [w for w in caught if isinstance(w.message, ClockDiscrepancyWarning)]
+    assert result.time_s.tolist() == [0.0, 5.0, 8.0, 9.0]
